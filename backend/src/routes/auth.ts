@@ -113,19 +113,27 @@ auth.post('/verify', async (c) => {
 
   if (!record) return c.json({ error: 'That code has expired. Ask for a new one.' }, 400);
 
-  if (record.attempts >= OTP_MAX_ATTEMPTS) {
+  // Claim an attempt before comparing, in one statement. Reading the count and incrementing it
+  // separately let a burst of parallel guesses all read zero and sail past the ceiling.
+  const claimed = await c.env.DB.prepare(
+    'UPDATE otp_codes SET attempts = attempts + 1 WHERE id = ? AND attempts < ? RETURNING attempts',
+  )
+    .bind(record.id, OTP_MAX_ATTEMPTS)
+    .first<{ attempts: number }>();
+
+  if (!claimed) {
     return c.json({ error: 'Too many wrong tries. Ask for a new code.' }, 429);
   }
 
   if ((await sha256Hex(code.trim())) !== record.code_hash) {
-    // Count the attempt before returning, or the ceiling is decorative.
-    await c.env.DB.prepare('UPDATE otp_codes SET attempts = attempts + 1 WHERE id = ?').bind(record.id).run();
-    return c.json({ error: 'That code is not right.', triesLeft: OTP_MAX_ATTEMPTS - record.attempts - 1 }, 400);
+    return c.json({ error: 'That code is not right.', triesLeft: OTP_MAX_ATTEMPTS - claimed.attempts }, 400);
   }
 
-  await c.env.DB.prepare('UPDATE otp_codes SET consumed_at = ? WHERE id = ?')
+  // Single use, even when two requests carry the right code at once: only one can flip it.
+  const consumed = await c.env.DB.prepare('UPDATE otp_codes SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL')
     .bind(new Date().toISOString(), record.id)
     .run();
+  if (!consumed.meta.changes) return c.json({ error: 'That code has already been used. Ask for a new one.' }, 400);
 
   const farm = await c.env.DB.prepare('SELECT * FROM farms WHERE phone = ?').bind(phone).first<FarmRow>();
   const install = await moveInstallBackup(c.env, phone);

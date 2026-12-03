@@ -8,7 +8,7 @@ import { addDaysIso, startOfTodayIso } from '@/utils/livestockRules';
 import { isReminderTypeEnabled } from '@/utils/reminderRules';
 import { loadLicenseStatus } from '@/db/license';
 import { PLAN_LABELS } from '@/lib/license/token';
-import { addDaysYmd, daysBetweenYmd, todayYmd } from '@/lib/license/status';
+import { REFERRAL_BONUS_MONTHS, TRIAL_MONTHS, addDaysYmd, daysBetweenYmd, todayYmd } from '@/lib/license/status';
 
 export const ANDROID_CHANNEL_ID = 'herdcare-reminders';
 
@@ -34,7 +34,10 @@ const RENEWAL_WARN_DAYS = [7, 3, 0];
  * app is first opened, so the warning is scheduled then and still arrives for a farmer who has not
  * opened the app for months, which is exactly the farmer it most needs to reach.
  */
-const RENEWAL_HORIZON_DAYS = 200;
+// Derived from the trial's length, so lengthening the trial cannot quietly outrun it again. A fixed
+// 200 days did: a referred trial runs about 212, so those farmers were never scheduled a warning.
+// 31 days a month is the most a calendar month can be, plus a week of margin.
+const RENEWAL_HORIZON_DAYS = (TRIAL_MONTHS + REFERRAL_BONUS_MONTHS) * 31 + 7;
 
 Notifications.setNotificationHandler({
   handleNotification: async () => ({

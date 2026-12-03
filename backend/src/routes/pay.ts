@@ -59,36 +59,21 @@ pay.post('/', async (c) => {
     });
   }
 
+  // A code that names no active agent is dropped rather than refused. A farmer who mistyped it
+  // still gets to pay; failing here instead used to break the farms -> agents foreign key and leave
+  // them with an error at checkout.
   const rawAgent = (body as any)?.agent;
-  const agentCode = typeof rawAgent === 'string' && rawAgent.trim() ? rawAgent.trim().toUpperCase() : null;
+  const typedAgent = typeof rawAgent === 'string' && rawAgent.trim() ? rawAgent.trim().toUpperCase() : null;
+  const agent = typedAgent
+    ? await c.env.DB.prepare('SELECT code FROM agents WHERE code = ? AND active = 1').bind(typedAgent).first<{ code: string }>()
+    : null;
+  const agentCode = agent?.code ?? null;
 
-  let farm = await c.env.DB.prepare('SELECT * FROM farms WHERE phone = ?').bind(phone).first<FarmRow>();
-
-  if (!farm) {
-    const id = crypto.randomUUID();
-    const now = new Date().toISOString();
-    await c.env.DB.prepare(
-      `INSERT INTO farms (id, phone, name, agent_code, plan, expires_at, activated_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-      .bind(id, phone, '', agentCode, 'trial', todayInNairobi(), now, now)
-      .run();
-    farm = {
-      id,
-      phone,
-      name: '',
-      agent_code: agentCode,
-      plan: 'trial',
-      expires_at: todayInNairobi(),
-      activated_at: now,
-      updated_at: now,
-    };
-  } else if (!farm.agent_code && agentCode) {
-    await c.env.DB.prepare('UPDATE farms SET agent_code = ?, updated_at = ? WHERE id = ?')
-      .bind(agentCode, new Date().toISOString(), farm.id)
-      .run();
-    farm = { ...farm, agent_code: agentCode };
-  }
+  // Nothing is written to `farms` here. Starting a payment proves nothing about who holds this
+  // number, and creating or tagging a farm at this point let anybody attach any number to their own
+  // agent code, taking its commission and the right to issue its recovery codes. The callback does
+  // it instead, once money has arrived from this number.
+  const farm = await c.env.DB.prepare('SELECT id FROM farms WHERE phone = ?').bind(phone).first<{ id: string }>();
 
   // The row id is generated before the push so it can travel as our own reference, giving a
   // second way to match the callback besides whatever id the provider issues.
@@ -109,10 +94,10 @@ pay.post('/', async (c) => {
   }
 
   await c.env.DB.prepare(
-    `INSERT INTO pending_payments (id, checkout_request_id, merchant_request_id, farm_id, phone, plan, amount)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO pending_payments (id, checkout_request_id, merchant_request_id, farm_id, phone, plan, amount, agent_code)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
   )
-    .bind(pendingId, push.reference, push.providerRef, farm?.id ?? null, phone, plan, amount)
+    .bind(pendingId, push.reference, push.providerRef, farm?.id ?? null, phone, plan, amount, agentCode)
     .run();
 
   return c.json({
@@ -246,16 +231,7 @@ pay.post('/callback/:secret', async (c) => {
     .bind(callback.detail, callback.receipt, new Date().toISOString(), pending.id)
     .run();
 
-  const farm = pending.farm_id
-    ? await c.env.DB.prepare('SELECT * FROM farms WHERE id = ?').bind(pending.farm_id).first<FarmRow>()
-    : await c.env.DB.prepare('SELECT * FROM farms WHERE phone = ?').bind(pending.phone).first<FarmRow>();
-
-  if (!farm) {
-    // Money arrived from a number with no subscription. Do not silently keep it: this needs a
-    // human, and the row above is the record they will need.
-    console.error('Payment received for an unknown farm', pending.phone, callback.receipt);
-    return ok;
-  }
+  const farm = await farmForSettledPayment(c.env, pending);
 
   await applyPayment(c.env, {
     farm,
@@ -266,3 +242,32 @@ pay.post('/callback/:secret', async (c) => {
 
   return ok;
 });
+
+/**
+ * The farm a confirmed payment belongs to, created on the farmer's first payment.
+ *
+ * This is the only place a farm is created or linked to an agent without an admin. It runs after
+ * the callback has matched the amount and the payer's number, so the agent link it writes is backed
+ * by money from that number, which is what lets `mayRecoverPhone` trust it. A farm that already has
+ * an agent keeps them.
+ */
+async function farmForSettledPayment(env: Env, pending: PendingPaymentRow): Promise<FarmRow> {
+  const agentCode = pending.agent_code ?? null;
+  const now = new Date().toISOString();
+
+  // INSERT OR IGNORE, so a retried callback racing the first one cannot fail on the unique phone.
+  await env.DB.prepare(
+    `INSERT OR IGNORE INTO farms (id, phone, name, agent_code, plan, expires_at, activated_at, updated_at)
+     VALUES (?, ?, '', ?, 'trial', ?, ?, ?)`,
+  )
+    .bind(crypto.randomUUID(), pending.phone, agentCode, todayInNairobi(), now, now)
+    .run();
+
+  if (agentCode) {
+    await env.DB.prepare('UPDATE farms SET agent_code = ?, updated_at = ? WHERE phone = ? AND agent_code IS NULL')
+      .bind(agentCode, now, pending.phone)
+      .run();
+  }
+
+  return (await env.DB.prepare('SELECT * FROM farms WHERE phone = ?').bind(pending.phone).first<FarmRow>())!;
+}

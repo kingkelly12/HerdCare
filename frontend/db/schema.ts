@@ -658,6 +658,11 @@ export const cloudInstall = sqliteTable('cloud_install', {
   lastSyncedBytes: integer('last_synced_bytes'),
   /** Fingerprint of what was last sent, so an unchanged farm is not uploaded again. */
   lastSyncedHash: text('last_synced_hash'),
+  /**
+   * Why the last automatic save was refused, or null once one succeeds. Kept so Settings can say
+   * the records have stopped saving, rather than showing an old "saved" time as if all were well.
+   */
+  lastSyncError: text('last_sync_error'),
 });
 
 /**
@@ -714,6 +719,12 @@ export const settings = sqliteTable('settings', {
    * replacement phone continues the same trial rather than starting a fresh one.
    */
   trialStartedAt: text('trial_started_at'),
+  /**
+   * The latest local date this install has seen, as YYYY-MM-DD. The free trial's counterpart to
+   * `licenses.clockHighWater`: without it, winding the phone's clock back kept a trial going for
+   * ever. Never restored from a backup file.
+   */
+  clockHighWater: text('clock_high_water'),
   /** Default price used to value a new milking; each record keeps its own copy once saved. */
   milkPricePerLitre: real('milk_price_per_litre').notNull().default(0),
   /** Standing prices for what customers take on credit. Copied onto each delivery when saved. */

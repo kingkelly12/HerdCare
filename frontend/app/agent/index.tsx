@@ -14,10 +14,8 @@ import { formatMoney } from '@/utils/money';
 import { formatDateForDisplay } from '@/utils/livestockRules';
 import {
   getAgentMe,
-  getAgentFarms,
-  getAgentEarnings,
+  getAgentDashboard,
   getAdminAgents,
-  getAgentPipeline,
   type AgentPipeline,
   type AgentSummary,
   type AgentFarm,
@@ -98,33 +96,21 @@ export default function AgentScreen() {
 
   async function loadDashboard(token: string, code?: string) {
     setRefreshing(true);
-    const [meRes, farmsRes, earningsRes, pipelineRes] = await Promise.all([
-      getAgentMe(token, code),
-      getAgentFarms(token, code),
-      getAgentEarnings(token, code),
-      getAgentPipeline(token, code),
-    ]);
+    const result = await getAgentDashboard(token, code);
     setRefreshing(false);
+    if (!result.ok) return;
 
-    if (pipelineRes.ok) {
-      setPipeline(pipelineRes.data);
-      // Only an agent's own list sets reminders on this phone. An admin looking at somebody
-      // else's must not start receiving that agent's follow-ups.
-      if (!code) {
-        await acceptPipeline(pipelineRes.data);
-        markPipelineSeen();
-      }
+    const { summary: nextSummary, farms: nextFarms, earnings: nextEarnings, pipeline: nextPipeline } = result.data;
+    setPipeline(nextPipeline);
+    // Only an agent's own list sets reminders on this phone. An admin looking at somebody else's
+    // must not start receiving that agent's follow-ups.
+    if (!code) {
+      await acceptPipeline(nextPipeline);
+      markPipelineSeen();
     }
-
-    if (meRes.ok) {
-      setSummary(meRes.data);
-    }
-    if (farmsRes.ok) {
-      setFarms(farmsRes.data.farms);
-    }
-    if (earningsRes.ok) {
-      setEarnings(earningsRes.data.earnings);
-    }
+    setSummary(nextSummary);
+    setFarms(nextFarms);
+    setEarnings(nextEarnings);
   }
 
   async function handleSignIn() {
@@ -147,7 +133,9 @@ export default function AgentScreen() {
       return;
     }
 
-    const newSession = { code, apiKey: key, name: check.data.agent.name };
+    // The code the server holds for this key, not the one typed: a slip in the code box would
+    // otherwise be saved and shared with farmers as this agent's referral code.
+    const newSession = { code: check.data.agent.code, apiKey: key, name: check.data.agent.name };
     await saveAgentSession(newSession);
     setSession(newSession);
     setSummary(check.data);

@@ -1,6 +1,5 @@
-import { asciiToBytes, base64UrlToBytes, bytesToBase64Url, bytesToUtf8, utf8ToBytes } from './encoding';
+import { asciiToBytes, base64UrlToBytes, bytesToBase64Url, utf8ToBytes } from './encoding';
 import type { Plan } from './plans';
-import { isPlan } from './plans';
 
 /**
  * Signing and checking HerdCare activation codes.
@@ -51,32 +50,6 @@ export async function signLicense(payload: LicensePayload, seedBase64Url: string
   const key = await importSigningKey(seedBase64Url);
   const signature = new Uint8Array(await crypto.subtle.sign('Ed25519', key, asciiToBytes(signingInput)));
   return `${signingInput}.${bytesToBase64Url(signature)}`;
-}
-
-/**
- * Reads a token's payload without checking the signature.
- *
- * Used only by the refresh endpoint, to learn which farm is asking. The answer is then looked up
- * in the database, which is the actual authority — so a forged token gets a lookup that fails
- * rather than a licence. Never trust these fields for anything else.
- */
-export function readUnverifiedPayload(token: string): LicensePayload | null {
-  const parts = token.trim().split('.');
-  if (parts.length !== 3 || parts[0] !== TOKEN_PREFIX) return null;
-
-  try {
-    const raw = JSON.parse(bytesToUtf8(base64UrlToBytes(parts[1]))) as Record<string, unknown>;
-    if (raw.v !== 1) return null;
-    if (typeof raw.acc !== 'string' || raw.acc.length === 0) return null;
-    if (typeof raw.farm !== 'string') return null;
-    if (!isPlan(raw.plan)) return null;
-    if (typeof raw.iat !== 'string' || typeof raw.exp !== 'string') return null;
-    if (raw.agent !== null && typeof raw.agent !== 'string') return null;
-
-    return { v: 1, acc: raw.acc, farm: raw.farm, plan: raw.plan, iat: raw.iat, exp: raw.exp, agent: raw.agent };
-  } catch {
-    return null;
-  }
 }
 
 /**

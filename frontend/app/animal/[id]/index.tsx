@@ -30,6 +30,7 @@ import { showUndoToast } from '@/components/ui/UndoToast';
 import { useColors } from '@/theme/colors';
 import { addDaysIso, daysFromToday, formatDateForDisplay, startOfTodayIso } from '@/utils/livestockRules';
 import { formatLitres, formatMoney } from '@/utils/money';
+import { useWriteGate } from '@/components/license/useWriteGate';
 
 const ALL_SECTIONS = [
   { value: 'overview', label: 'Overview' },
@@ -88,6 +89,7 @@ function TimelineEntry({ children, index = 0 }: { children: React.ReactNode; ind
 
 export default function AnimalDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
+  const mayWrite = useWriteGate();
   const [section, setSection] = useState<Section>('overview');
   const colors = useColors();
 
@@ -173,6 +175,7 @@ export default function AnimalDetailScreen() {
 
   async function updateStatus(status: AnimalStatus) {
     if (status === animal.status) return;
+    if (!mayWrite()) return;
     const previousStatus = animal.status;
     const tag = animal.tagNumber;
     await db.update(animals).set({ status, updatedAt: new Date().toISOString() }).where(eq(animals.id, id));

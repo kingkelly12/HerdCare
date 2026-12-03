@@ -33,7 +33,13 @@ export async function downloadBackup(): Promise<ApiResult<RestoreSummary>> {
     return { ok: false, error: 'The stored backup could not be read.' };
   }
 
-  const summary = await restoreBackup(bundle);
+  let summary: RestoreSummary;
+  try {
+    summary = await restoreBackup(bundle);
+  } catch (error) {
+    // The restore runs in one transaction, so a failure has changed nothing on this phone.
+    return { ok: false, error: error instanceof Error ? error.message : 'The stored backup could not be restored.' };
+  }
   await recordCloudRestore();
   return { ok: true, data: summary };
 }

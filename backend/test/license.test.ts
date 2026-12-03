@@ -11,7 +11,7 @@ import { join } from 'node:path';
 // The library the app verifies with. A dev dependency here purely so this test can prove the
 // Worker's WebCrypto signatures and the app's tweetnacl verifier agree.
 import nacl from 'tweetnacl';
-import { signLicense, normalisePhone, readUnverifiedPayload, type LicensePayload } from '../src/license';
+import { signLicense, normalisePhone, type LicensePayload } from '../src/license';
 import { addMonthsYmd, daysBetweenYmd, todayInNairobi, PLAN_PRICES, referredTrialEndsOn } from '../src/plans';
 import { buildPipeline } from '../src/pipeline';
 import { DEFAULT_ACTIVATION_BOUNTY, DEFAULT_COMMISSION_RATE, calculateCommission, releasableBounty } from '../src/commission';
@@ -73,10 +73,6 @@ async function main() {
       !nacl.sign.detached.verify(utf8ToBytes(`HC1.${body}`), base64UrlToBytes(signature), wrongKey.publicKey),
     );
 
-    const round = readUnverifiedPayload(token);
-    check('payload round-trips intact', round?.acc === payload.acc && round?.exp === payload.exp);
-    check('rejects a malformed token', readUnverifiedPayload('not-a-token') === null);
-    check('rejects the wrong version prefix', readUnverifiedPayload(token.replace(/^HC1/, 'HC2')) === null);
   }
 
   console.log('\nphone normalisation');
@@ -261,8 +257,8 @@ async function main() {
 
   console.log('\nwho may recover a farm');
   {
-    const rule = (isAdmin: boolean, callerAgentCode: string | null, farmAgentCode: string | null, installAgentCodes: (string | null)[] = []) =>
-      mayRecoverPhone({ isAdmin, callerAgentCode, farmAgentCode, installAgentCodes });
+    const rule = (isAdmin: boolean, callerAgentCode: string | null, farmAgentCode: string | null) =>
+      mayRecoverPhone({ isAdmin, callerAgentCode, farmAgentCode });
     check('an admin may recover any farm', rule(true, null, 'KAMA-101'));
     check('an admin may recover an unsigned farm', rule(true, null, null));
     check('an agent may recover their own farm', rule(false, 'KAMA-101', 'KAMA-101'));
@@ -271,12 +267,9 @@ async function main() {
     check("an agent may NOT recover another agent's farm", !rule(false, 'NEWB-999', 'KAMA-101'));
     check('an agent may NOT recover a farm nobody signed', !rule(false, 'NEWB-999', null));
     check('a caller with no identity may recover nothing', !rule(false, null, 'KAMA-101'));
-
-    // Free-trial farmers: only the agent the farmer's own phone names in its backups.
-    check("a trial farmer's own agent may recover them", rule(false, 'KAMA-101', null, ['KAMA-101']));
-    check('another agent may NOT recover a trial farmer', !rule(false, 'NEWB-999', null, ['KAMA-101']));
-    check('a trial farmer with no agent on their phone is admin-only', !rule(false, 'NEWB-999', null, [null]));
-    check('a paying farm follows the farm, not an old install', !rule(false, 'NEWB-999', 'KAMA-101', ['NEWB-999']));
+    // Trial farmers have no farm row. An install's self-reported agent code is forgeable, so they
+    // are admin-only, whatever any install claims.
+    check('a trial farmer is admin-only', !rule(false, 'KAMA-101', null));
   }
 
   console.log('\nagent pipeline');

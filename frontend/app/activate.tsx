@@ -10,7 +10,7 @@ import { TextField } from '@/components/ui/TextField';
 import { Callout } from '@/components/ui/Callout';
 import { useLicense } from '@/components/license/LicenseProvider';
 import { clearLicense } from '@/db/license';
-import { getSettings, updateSettings } from '@/db/reminders';
+import { getSettings } from '@/db/reminders';
 import { useCapabilities } from '@/lib/api/capabilities';
 import { startPayment, waitForPayment } from '@/lib/api/payments';
 import type { Plan } from '@/lib/license/token';
@@ -365,12 +365,10 @@ export default function ActivateScreen() {
             <TextField
               label="Agent referral code (optional)"
               value={agentCode}
-              onChangeText={(next) => {
-                const upper = next.toUpperCase();
-                setAgentCode(upper);
-                // A changed code is re-sent to the server, so the right agent follows this farmer.
-                updateSettings({ agentCode: upper.trim() || null, referralSyncedAt: null }).catch(() => {});
-              }}
+              // Kept on this screen only and sent with the payment, where the server checks it. Saving
+              // it to settings here gave an unchecked code the referral bonus month; linking to an
+              // agent goes through Settings, which checks the code with the server first.
+              onChangeText={(next) => setAgentCode(next.toUpperCase())}
               autoCapitalize="characters"
               autoCorrect={false}
               placeholder="e.g. AGT-001"

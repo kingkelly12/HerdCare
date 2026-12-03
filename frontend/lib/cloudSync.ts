@@ -1,4 +1,5 @@
 import * as Crypto from 'expo-crypto';
+import { addDatabaseChangeListener } from 'expo-sqlite';
 import { eq } from 'drizzle-orm';
 import { db } from '@/db/client';
 import { cloudInstall, type CloudInstall } from '@/db/schema';
@@ -32,6 +33,8 @@ export type SyncState =
   | { state: 'empty' }
   /** No signal, or the server did not answer. It will try again later on its own. */
   | { state: 'offline'; message: string }
+  /** The server asked it to wait (it saved a moment ago). It will try again on its own. */
+  | { state: 'later'; message: string }
   /** This farm's backup was moved to another phone during a recovery. This phone stops saving. */
   | { state: 'moved' }
   | { state: 'failed'; message: string }
@@ -41,6 +44,27 @@ type Listener = (syncing: boolean) => void;
 const listeners = new Set<Listener>();
 let inFlight: Promise<SyncState> | null = null;
 let lastAutoAttempt = 0;
+
+/**
+ * Whether anything worth backing up has been written since the copy online was last known to match.
+ *
+ * Working that out by building the whole backup meant reading every table and encoding the farm as
+ * JSON on the one JavaScript thread, each time the farmer came back to the app, only to learn that
+ * nothing had changed. SQLite's change hook (the database is opened with `enableChangeListener`)
+ * now counts writes instead, so an idle return costs nothing. Generations rather than a flag, so a
+ * record saved while an upload is running is not forgotten when that upload finishes.
+ *
+ * Starts dirty: the first check after launch still does the full fingerprint comparison.
+ */
+let changeGeneration = 1;
+let cleanGeneration = 0;
+
+/** Tables that are not part of a backup, or are this sync's own bookkeeping. */
+const IGNORED_TABLES = new Set(['cloud_install', 'reminders', '__drizzle_migrations']);
+
+addDatabaseChangeListener((event) => {
+  if (!IGNORED_TABLES.has(event.tableName)) changeGeneration++;
+});
 
 /** Lets a screen show "Saving…" while a sync started elsewhere is running. */
 export function onSyncActivity(listener: Listener): () => void {
@@ -112,7 +136,18 @@ export function autoSyncBackup(): Promise<SyncState> {
 
 async function runSync(force: boolean): Promise<SyncState> {
   if (!isCloudConfigured()) return { state: 'unavailable' };
+  if (!force && changeGeneration === cleanGeneration) return { state: 'unchanged' };
 
+  // Captured before reading, so writes that land during the upload keep the farm marked dirty.
+  const generation = changeGeneration;
+  const outcome = await uploadIfChanged(force);
+  if (outcome.state === 'saved' || outcome.state === 'unchanged' || outcome.state === 'empty') {
+    cleanGeneration = generation;
+  }
+  return outcome;
+}
+
+async function uploadIfChanged(force: boolean): Promise<SyncState> {
   const bundle = await buildBackup();
   const records = recordCount(bundle);
   // An empty farm is never sent. Besides being pointless, it could never be what a farmer wants
@@ -123,14 +158,20 @@ async function runSync(force: boolean): Promise<SyncState> {
   const [phone, prefs] = await Promise.all([knownPhone(), getSettings()]);
   const agentCode = prefs?.agentCode ?? null;
 
-  const data = JSON.stringify(bundle);
-  // `exportedAt` changes every time, so it is left out of the fingerprint; the number and agent
-  // are put in, so linking an agent or paying re-sends the copy with its new label.
+  // The records are encoded once and reused for both the fingerprint and the upload; this used to
+  // encode the whole farm twice. `exportedAt` changes every time, so it stays out of the
+  // fingerprint; the number and agent go in, so linking an agent or paying re-sends the copy.
+  const recordsJson = JSON.stringify(bundle.data);
   const fingerprint = await Crypto.digestStringAsync(
     Crypto.CryptoDigestAlgorithm.SHA256,
-    JSON.stringify({ ...bundle, exportedAt: null, phone, agentCode }),
+    `${JSON.stringify({ phone, agentCode, counts: bundle.counts })}\n${recordsJson}`,
   );
   if (!force && fingerprint === install.lastSyncedHash) return { state: 'unchanged' };
+
+  // Assembled by hand around the already-encoded records. Parses to exactly what
+  // JSON.stringify(bundle) produced, so restoring is unchanged.
+  const { data: _records, ...header } = bundle;
+  const data = `${JSON.stringify(header).slice(0, -1)},"data":${recordsJson}}`;
 
   const result = await apiRequest<{ saved: boolean; sizeBytes: number; savedAt: string }>('/sync', {
     method: 'PUT',
@@ -141,15 +182,24 @@ async function runSync(force: boolean): Promise<SyncState> {
 
   if (!result.ok) {
     if (result.status === 401) return { state: 'moved' };
+    if (result.status === 429) return { state: 'later', message: result.error };
     if (result.offline || result.status === 404 || (result.status ?? 0) >= 500) {
       return { state: 'offline', message: result.error };
     }
+    // A refusal that will not fix itself, such as records grown too large to save online. Kept on
+    // the phone so Settings keeps saying so, even when it was an automatic save nobody watched.
+    await db.update(cloudInstall).set({ lastSyncError: result.error }).where(eq(cloudInstall.id, ROW_ID));
     return { state: 'failed', message: result.error };
   }
 
   await db
     .update(cloudInstall)
-    .set({ lastSyncedAt: result.data.savedAt, lastSyncedBytes: result.data.sizeBytes, lastSyncedHash: fingerprint })
+    .set({
+      lastSyncedAt: result.data.savedAt,
+      lastSyncedBytes: result.data.sizeBytes,
+      lastSyncedHash: fingerprint,
+      lastSyncError: null,
+    })
     .where(eq(cloudInstall.id, ROW_ID));
   return { state: 'saved', savedAt: result.data.savedAt, sizeBytes: result.data.sizeBytes };
 }
@@ -175,7 +225,13 @@ export async function restoreFromInstall(install: { id: string; key: string }): 
     return { ok: false, error: 'The saved copy could not be read.' };
   }
 
-  const summary = await restoreBackup(bundle);
+  let summary: RestoreSummary;
+  try {
+    summary = await restoreBackup(bundle);
+  } catch (error) {
+    // The restore runs in one transaction, so a failure has changed nothing on this phone.
+    return { ok: false, error: error instanceof Error ? error.message : 'The saved copy could not be restored.' };
+  }
 
   // This phone now owns that backup and keeps saving to it. The fingerprint is cleared so the
   // merged records, which may include things logged here first, go up at the next sync.

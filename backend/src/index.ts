@@ -1,10 +1,11 @@
 import { Hono } from 'hono';
 import type { AgentRow, Env, FarmRow } from './types';
-import { normalisePhone, readUnverifiedPayload } from './license';
+import { normalisePhone } from './license';
 import { PLAN_PRICES, PRICE_CURRENCY, isPlan, todayInNairobi } from './plans';
-import { applyPayment, describeFarm, issueToken } from './subscription';
+import { applyPayment, describeFarm } from './subscription';
 import { randomOtp, randomToken, secretsMatch, sha256Hex } from './crypto';
 import { sendRenewalNotices } from './reminders';
+import { pruneOldRows } from './housekeeping';
 import { mayRecoverPhone } from './authz';
 import { DEFAULT_ACTIVATION_BOUNTY, DEFAULT_COMMISSION_RATE } from './commission';
 import { getPaymentProvider } from './payments';
@@ -141,30 +142,6 @@ app.post('/activate', requireAdmin, async (c) => {
     commission: { commission: result.commission, bounty: result.bounty, note: result.note },
     duplicate: result.duplicate,
   });
-});
-
-/**
- * Hands a phone a fresh code. The app's quiet refresh when it has signal.
- *
- * It presents whatever code it currently holds, even an expired one. Holding a code is what proves
- * the request comes from a phone that already has a licence, without a password a farmer would
- * have to remember. The signature is not checked here on purpose: the database is the authority,
- * so a forged code simply finds no farm.
- */
-app.post('/refresh', async (c) => {
-  const body = await c.req.json().catch(() => null);
-  const token = typeof (body as any)?.token === 'string' ? (body as any).token : '';
-
-  const payload = readUnverifiedPayload(token);
-  if (!payload) return c.json({ error: 'Send the activation code this phone is currently using.' }, 400);
-
-  const farm = await c.env.DB.prepare('SELECT * FROM farms WHERE phone = ?')
-    .bind(normalisePhone(payload.acc))
-    .first<FarmRow>();
-
-  if (!farm) return c.json({ error: 'No subscription found for this number.' }, 404);
-
-  return c.json({ farm: describeFarm(farm), token: await issueToken(c.env, farm, 'refresh') });
 });
 
 app.get('/farms/:phone', requireAdmin, async (c) => {
@@ -309,23 +286,23 @@ app.post('/admin/recover', requireAdminOrAgent, async (c) => {
   // could pull any farmer's records by knowing their phone number. The same 404 is returned whether
   // the farm does not exist or belongs to somebody else, so this cannot be used to discover which
   // numbers are customers.
-  // Farmers still on their free trial have no farm row, only automatic backups, so the agent their
-  // own phone names in those backups counts as theirs too.
-  const { results: installRows } = await c.env.DB.prepare(
-    'SELECT i.agent_code FROM installs i JOIN install_backups b ON b.install_id = i.id WHERE i.phone = ?',
-  )
-    .bind(phone)
-    .all<{ agent_code: string | null }>();
+  // Farmers still on their free trial have no farm row, only automatic backups. Those are admin-only:
+  // the agent code an install reports is unverified, so it cannot grant recovery (see authz.ts).
+  const allowed = mayRecoverPhone({
+    isAdmin: c.get('isAdmin'),
+    callerAgentCode: c.get('agentCode'),
+    farmAgentCode: farm?.agent_code ?? null,
+  });
 
-  if (
-    (!farm && (installRows ?? []).length === 0) ||
-    !mayRecoverPhone({
-      isAdmin: c.get('isAdmin'),
-      callerAgentCode: c.get('agentCode'),
-      farmAgentCode: farm?.agent_code ?? null,
-      installAgentCodes: (installRows ?? []).map((row) => row.agent_code),
-    })
-  ) {
+  const hasInstallBackup = !farm && allowed
+    ? await c.env.DB.prepare(
+        'SELECT 1 AS found FROM installs i JOIN install_backups b ON b.install_id = i.id WHERE i.phone = ? LIMIT 1',
+      )
+        .bind(phone)
+        .first<{ found: number }>()
+    : null;
+
+  if (!allowed || (!farm && !hasInstallBackup)) {
     return c.json({ error: 'No farmer with that number among yours.' }, 404);
   }
 
@@ -368,6 +345,11 @@ export default {
       sendRenewalNotices(env)
         .then((summary) => console.log('Renewal notices', JSON.stringify(summary)))
         .catch((error) => console.error('Renewal notices failed', error)),
+    );
+    ctx.waitUntil(
+      pruneOldRows(env)
+        .then((removed) => console.log('Pruned old rows', JSON.stringify(removed)))
+        .catch((error) => console.error('Pruning old rows failed', error)),
     );
   },
 };

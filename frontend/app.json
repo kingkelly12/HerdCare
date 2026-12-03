@@ -60,7 +60,8 @@
             "enableFullScreenImage_legacy": true
           }
         }
-      ]
+      ],
+      "expo-secure-store"
     ],
     "experiments": {
       "typedRoutes": true

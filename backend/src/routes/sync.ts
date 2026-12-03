@@ -43,7 +43,37 @@ async function access(env: Env, installId: unknown, key: string | undefined): Pr
   return { ok: true, exists: true };
 }
 
+/**
+ * D1 refuses any row over 2,000,000 bytes. The stored payload is base64 gzip, so this is checked
+ * after compressing. Without it, a large farm's backup failed inside D1 as a 500, which the app
+ * reads as "no signal" and so never told the farmer their records had stopped saving.
+ */
+const MAX_STORED_CHARS = 1_900_000;
+/**
+ * Refuse oversized requests from the Content-Length header, before parsing a byte. The data arrives
+ * as a JSON string inside JSON, so escaping inflates it; this leaves room for that.
+ */
+const MAX_REQUEST_BYTES = Math.ceil(MAX_BACKUP_BYTES * 1.25);
+/** One phone saving more often than this is a loop or an abuser, not a farmer. */
+const MIN_SECONDS_BETWEEN_SAVES = 60;
+/**
+ * New installs one network address may start in an hour. A real phone creates exactly one, ever.
+ * Kept generous because Kenyan mobile networks put many subscribers behind one shared address.
+ */
+const NEW_INSTALLS_PER_ADDRESS_PER_HOUR = 20;
+
+/** The caller's address, hashed with a server secret so the database never holds a raw IP. */
+async function addressHash(env: Env, ip: string | undefined): Promise<string | null> {
+  if (!ip) return null;
+  return sha256Hex(`install-address:${ip}:${env.ADMIN_TOKEN ?? ''}`);
+}
+
 sync.put('/', async (c) => {
+  const declaredLength = Number(c.req.header('content-length') ?? 0);
+  if (declaredLength > MAX_REQUEST_BYTES) {
+    return c.json({ error: 'Your records are too large to save online.', maxBytes: MAX_BACKUP_BYTES }, 413);
+  }
+
   const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
   if (!body) return c.json({ error: 'Expected a JSON body.' }, 400);
 
@@ -57,7 +87,31 @@ sync.put('/', async (c) => {
   const text = typeof payload === 'string' ? payload : JSON.stringify(payload);
   const sizeBytes = new TextEncoder().encode(text).length;
   if (sizeBytes > MAX_BACKUP_BYTES) {
-    return c.json({ error: 'That backup is too large.', maxBytes: MAX_BACKUP_BYTES }, 413);
+    return c.json({ error: 'Your records are too large to save online.', maxBytes: MAX_BACKUP_BYTES }, 413);
+  }
+
+  // Both checks below run before the gzip, which is the expensive step, so refusing is cheap.
+  const address = await addressHash(c.env, c.req.header('cf-connecting-ip'));
+  if (check.exists) {
+    const last = await c.env.DB.prepare('SELECT updated_at FROM install_backups WHERE install_id = ?')
+      .bind(installId)
+      .first<{ updated_at: string }>();
+    if (last && Date.now() - Date.parse(last.updated_at) < MIN_SECONDS_BETWEEN_SAVES * 1000) {
+      return c.json({ error: 'Saved a moment ago. Try again in a minute.' }, 429);
+    }
+  } else if (address) {
+    const anHourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    const recent = await c.env.DB.prepare('SELECT COUNT(*) AS n FROM installs WHERE created_address = ? AND created_at > ?')
+      .bind(address, anHourAgo)
+      .first<{ n: number }>();
+    if ((recent?.n ?? 0) >= NEW_INSTALLS_PER_ADDRESS_PER_HOUR) {
+      return c.json({ error: 'Too many new backups from this network. It will try again later.' }, 429);
+    }
+  }
+
+  const compressed = await gzipToBase64(text);
+  if (compressed.length > MAX_STORED_CHARS) {
+    return c.json({ error: 'Your records are too large to save online.', maxBytes: MAX_BACKUP_BYTES }, 413);
   }
 
   const phone =
@@ -68,8 +122,10 @@ sync.put('/', async (c) => {
   const now = new Date().toISOString();
 
   if (!check.exists) {
-    await c.env.DB.prepare('INSERT INTO installs (id, key_hash, phone, agent_code, last_seen_at) VALUES (?, ?, ?, ?, ?)')
-      .bind(installId, await sha256Hex(key!), phone, agentCode, now)
+    await c.env.DB.prepare(
+      'INSERT INTO installs (id, key_hash, phone, agent_code, last_seen_at, created_address) VALUES (?, ?, ?, ?, ?, ?)',
+    )
+      .bind(installId, await sha256Hex(key!), phone, agentCode, now, address)
       .run();
   } else {
     await c.env.DB.prepare('UPDATE installs SET phone = COALESCE(?, phone), agent_code = COALESCE(?, agent_code), last_seen_at = ? WHERE id = ?')
@@ -84,7 +140,7 @@ sync.put('/', async (c) => {
        payload = excluded.payload, size_bytes = excluded.size_bytes,
        record_count = excluded.record_count, updated_at = excluded.updated_at`,
   )
-    .bind(installId, await gzipToBase64(text), sizeBytes, Number.isFinite(records) ? records : 0, now)
+    .bind(installId, compressed, sizeBytes, Number.isFinite(records) ? records : 0, now)
     .run();
 
   return c.json({ saved: true, sizeBytes, savedAt: now });

@@ -160,3 +160,35 @@ export function registerAgent(data: { name: string; phone: string }): Promise<Ap
   });
 }
 
+
+export interface AgentDashboard {
+  summary: AgentSummary;
+  farms: AgentFarm[];
+  earnings: AgentEarning[];
+  pipeline: AgentPipeline;
+}
+
+/**
+ * Everything the Agent Portal shows, in one request instead of four. Falls back to the four
+ * separate calls against a server too old to have `/agents/me/dashboard`.
+ */
+export async function getAgentDashboard(token: string, agentCode?: string): Promise<ApiResult<AgentDashboard>> {
+  const query = agentCode ? `?code=${encodeURIComponent(agentCode)}` : '';
+  const combined = await apiRequest<AgentDashboard>(`/agents/me/dashboard${query}`, { token });
+  if (combined.ok || combined.status !== 404) return combined;
+
+  const [me, farms, earnings, pipeline] = await Promise.all([
+    getAgentMe(token, agentCode),
+    getAgentFarms(token, agentCode),
+    getAgentEarnings(token, agentCode),
+    getAgentPipeline(token, agentCode),
+  ]);
+  if (!me.ok) return me;
+  if (!farms.ok) return farms;
+  if (!earnings.ok) return earnings;
+  if (!pipeline.ok) return pipeline;
+  return {
+    ok: true,
+    data: { summary: me.data, farms: farms.data.farms, earnings: earnings.data.earnings, pipeline: pipeline.data },
+  };
+}

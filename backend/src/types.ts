@@ -64,6 +64,8 @@ export interface PendingPaymentRow {
   result_code: number | null;
   result_desc: string | null;
   mpesa_ref: string | null;
+  /** Checked against `agents` when the push started; written to the farm only once paid. */
+  agent_code: string | null;
   created_at: string;
   settled_at: string | null;
 }

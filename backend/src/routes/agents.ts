@@ -43,79 +43,67 @@ async function resolveAuth(env: Env, header: string | undefined, queryCode?: str
   return { isAdmin: false, agent, targetCode: agent.code };
 }
 
-agents.get('/me', async (c) => {
-  const queryCode = c.req.query('code')?.trim();
-  const auth = await resolveAuth(c.env, c.req.header('authorization'), queryCode);
-  if (!auth) return c.json({ error: 'Not authorised.' }, 401);
+/** Whether an admin is looking at the whole network rather than one agent. */
+function isEveryone(auth: AuthContext): boolean {
+  return auth.isAdmin && (!auth.targetCode || auth.targetCode === 'ALL');
+}
 
-  if (auth.isAdmin && (!auth.targetCode || auth.targetCode === 'ALL')) {
-    const farms = await c.env.DB.prepare('SELECT COUNT(*) AS n FROM farms').first<{ n: number }>();
-    const owed = await c.env.DB.prepare(
-      'SELECT COALESCE(SUM(commission + bounty), 0) AS total FROM payments WHERE settled_at IS NULL',
-    ).first<{ total: number }>();
-    const settled = await c.env.DB.prepare(
-      'SELECT COALESCE(SUM(commission + bounty), 0) AS total FROM payments WHERE settled_at IS NOT NULL',
-    ).first<{ total: number }>();
+function agentCodeOf(auth: AuthContext): string {
+  return auth.agent?.code ?? auth.targetCode ?? '';
+}
 
-    return c.json({
-      agent: { code: 'ALL', name: 'Master Overview' },
-      farms: farms?.n ?? 0,
-      currency: PRICE_CURRENCY,
-      owed: owed?.total ?? 0,
-      settled: settled?.total ?? 0,
-    });
-  }
+/** Farms, owed and settled, in one round trip to D1 rather than three. */
+async function summaryFor(env: Env, auth: AuthContext) {
+  const everyone = isEveryone(auth);
+  const agentCode = agentCodeOf(auth);
+  const where = everyone ? '' : 'WHERE agent_code = ?';
+  const and = everyone ? 'WHERE' : 'AND';
+  const bind = (statement: D1PreparedStatement) => (everyone ? statement : statement.bind(agentCode));
 
-  const agentCode = auth.agent?.code ?? auth.targetCode ?? '';
-  const agentName = auth.agent?.name ?? (agentCode || 'Agent');
+  const [farms, owed, settled] = await env.DB.batch<{ n?: number; total?: number }>([
+    bind(env.DB.prepare(`SELECT COUNT(*) AS n FROM farms ${where}`)),
+    bind(env.DB.prepare(`SELECT COALESCE(SUM(commission + bounty), 0) AS total FROM payments ${where} ${and} settled_at IS NULL`)),
+    bind(env.DB.prepare(`SELECT COALESCE(SUM(commission + bounty), 0) AS total FROM payments ${where} ${and} settled_at IS NOT NULL`)),
+  ]);
 
-  const farms = await c.env.DB.prepare('SELECT COUNT(*) AS n FROM farms WHERE agent_code = ?')
-    .bind(agentCode)
-    .first<{ n: number }>();
-
-  const owed = await c.env.DB.prepare(
-    'SELECT COALESCE(SUM(commission + bounty), 0) AS total FROM payments WHERE agent_code = ? AND settled_at IS NULL',
-  )
-    .bind(agentCode)
-    .first<{ total: number }>();
-
-  const settled = await c.env.DB.prepare(
-    'SELECT COALESCE(SUM(commission + bounty), 0) AS total FROM payments WHERE agent_code = ? AND settled_at IS NOT NULL',
-  )
-    .bind(agentCode)
-    .first<{ total: number }>();
-
-  return c.json({
-    agent: { code: agentCode, name: agentName },
-    farms: farms?.n ?? 0,
+  return {
+    agent: everyone
+      ? { code: 'ALL', name: 'Master Overview' }
+      : { code: agentCode, name: auth.agent?.name ?? (agentCode || 'Agent') },
+    farms: farms.results?.[0]?.n ?? 0,
     currency: PRICE_CURRENCY,
-    owed: owed?.total ?? 0,
-    settled: settled?.total ?? 0,
-  });
-});
+    owed: owed.results?.[0]?.total ?? 0,
+    settled: settled.results?.[0]?.total ?? 0,
+  };
+}
 
 /** The agent's farms, soonest to lapse first, because that is the list they should work from. */
-agents.get('/me/farms', async (c) => {
-  const queryCode = c.req.query('code')?.trim();
-  const auth = await resolveAuth(c.env, c.req.header('authorization'), queryCode);
-  if (!auth) return c.json({ error: 'Not authorised.' }, 401);
+async function farmsFor(env: Env, auth: AuthContext) {
+  const { results } = isEveryone(auth)
+    ? await env.DB.prepare('SELECT * FROM farms ORDER BY expires_at ASC LIMIT 300').all<FarmRow>()
+    : await env.DB.prepare('SELECT * FROM farms WHERE agent_code = ? ORDER BY expires_at ASC LIMIT 200')
+        .bind(agentCodeOf(auth))
+        .all<FarmRow>();
+  return { farms: (results ?? []).map((farm) => describeFarm(farm)) };
+}
 
-  if (auth.isAdmin && (!auth.targetCode || auth.targetCode === 'ALL')) {
-    const { results } = await c.env.DB.prepare(
-      'SELECT * FROM farms ORDER BY expires_at ASC LIMIT 300',
-    ).all<FarmRow>();
-    return c.json({ farms: (results ?? []).map((farm) => describeFarm(farm)) });
-  }
-
-  const agentCode = auth.agent?.code ?? auth.targetCode ?? '';
-  const { results } = await c.env.DB.prepare(
-    'SELECT * FROM farms WHERE agent_code = ? ORDER BY expires_at ASC LIMIT 200',
-  )
-    .bind(agentCode)
-    .all<FarmRow>();
-
-  return c.json({ farms: (results ?? []).map((farm) => describeFarm(farm)) });
-});
+/** Every payment they have earned on, newest first. */
+async function earningsFor(env: Env, auth: AuthContext) {
+  const { results } = isEveryone(auth)
+    ? await env.DB.prepare(
+        `SELECT p.paid_at, p.plan, p.amount, p.commission, p.bounty, p.settled_at, f.phone, f.name
+         FROM payments p JOIN farms f ON f.id = p.farm_id
+         ORDER BY p.created_at DESC LIMIT 200`,
+      ).all()
+    : await env.DB.prepare(
+        `SELECT p.paid_at, p.plan, p.amount, p.commission, p.bounty, p.settled_at, f.phone, f.name
+         FROM payments p JOIN farms f ON f.id = p.farm_id
+         WHERE p.agent_code = ? ORDER BY p.created_at DESC LIMIT 100`,
+      )
+        .bind(agentCodeOf(auth))
+        .all();
+  return { currency: PRICE_CURRENCY, earnings: results ?? [] };
+}
 
 /**
  * Every farmer an agent has, at whatever stage: introduced and on the free trial, paying, or gone
@@ -126,68 +114,79 @@ agents.get('/me/farms', async (c) => {
  * which it does once that farmer has paid with this agent's code. Anything else would let an agent
  * look up whether any number in Kenya is a paying customer.
  */
-agents.get('/me/pipeline', async (c) => {
-  const queryCode = c.req.query('code')?.trim();
-  const auth = await resolveAuth(c.env, c.req.header('authorization'), queryCode);
-  if (!auth) return c.json({ error: 'Not authorised.' }, 401);
-
-  const everyone = auth.isAdmin && (!auth.targetCode || auth.targetCode === 'ALL');
-  const agentCode = auth.agent?.code ?? auth.targetCode ?? '';
+async function pipelineFor(env: Env, auth: AuthContext) {
+  const everyone = isEveryone(auth);
+  const agentCode = agentCodeOf(auth);
   const scope = everyone ? '' : 'WHERE agent_code = ?';
-  const bind = <T extends D1PreparedStatement>(statement: T) => (everyone ? statement : statement.bind(agentCode));
+  const bind = (statement: D1PreparedStatement) => (everyone ? statement : statement.bind(agentCode));
 
-  const [referralRows, farmRows, paymentRows] = await Promise.all([
+  const [referralRows, farmRows, paymentRows] = await env.DB.batch([
+    bind(env.DB.prepare(`SELECT phone, name, trial_ends_at, created_at FROM referrals ${scope} ORDER BY created_at DESC LIMIT 1000`)),
+    bind(env.DB.prepare(`SELECT phone, name, plan, expires_at, activated_at FROM farms ${scope} LIMIT 1000`)),
     bind(
-      c.env.DB.prepare(`SELECT phone, name, trial_ends_at, created_at FROM referrals ${scope} ORDER BY created_at DESC LIMIT 1000`),
-    ).all<ReferralInput>(),
-    bind(
-      c.env.DB.prepare(`SELECT phone, name, plan, expires_at, activated_at FROM farms ${scope} LIMIT 1000`),
-    ).all<FarmInput>(),
-    bind(
-      c.env.DB.prepare(
+      env.DB.prepare(
         `SELECT f.phone, f.name, p.plan, p.amount, (p.commission + p.bounty) AS earned, p.paid_at
          FROM payments p JOIN farms f ON f.id = p.farm_id
          ${everyone ? '' : 'WHERE p.agent_code = ?'} ${everyone ? 'WHERE' : 'AND'} p.plan != 'trial' AND p.amount > 0
          ORDER BY p.paid_at DESC LIMIT 2000`,
       ),
-    ).all<PaymentInput>(),
+    ),
   ]);
 
   const pipeline = buildPipeline(
-    referralRows.results ?? [],
-    farmRows.results ?? [],
-    paymentRows.results ?? [],
+    (referralRows.results ?? []) as unknown as ReferralInput[],
+    (farmRows.results ?? []) as unknown as FarmInput[],
+    (paymentRows.results ?? []) as unknown as PaymentInput[],
     todayInNairobi(),
   );
+  return { currency: PRICE_CURRENCY, today: todayInNairobi(), ...pipeline };
+}
 
-  return c.json({ currency: PRICE_CURRENCY, today: todayInNairobi(), ...pipeline });
+/** Resolves the caller once, or answers 401. */
+async function authorise(c: { env: Env; req: { header(name: string): string | undefined; query(name: string): string | undefined } }) {
+  return resolveAuth(c.env, c.req.header('authorization'), c.req.query('code')?.trim());
+}
+
+agents.get('/me', async (c) => {
+  const auth = await authorise(c);
+  if (!auth) return c.json({ error: 'Not authorised.' }, 401);
+  return c.json(await summaryFor(c.env, auth));
 });
 
-/** Every payment they have earned on, newest first. */
-agents.get('/me/earnings', async (c) => {
-  const queryCode = c.req.query('code')?.trim();
-  const auth = await resolveAuth(c.env, c.req.header('authorization'), queryCode);
+agents.get('/me/farms', async (c) => {
+  const auth = await authorise(c);
   if (!auth) return c.json({ error: 'Not authorised.' }, 401);
+  return c.json(await farmsFor(c.env, auth));
+});
 
-  if (auth.isAdmin && (!auth.targetCode || auth.targetCode === 'ALL')) {
-    const { results } = await c.env.DB.prepare(
-      `SELECT p.paid_at, p.plan, p.amount, p.commission, p.bounty, p.settled_at, f.phone, f.name
-       FROM payments p JOIN farms f ON f.id = p.farm_id
-       ORDER BY p.created_at DESC LIMIT 200`,
-    ).all();
-    return c.json({ currency: PRICE_CURRENCY, earnings: results ?? [] });
-  }
+agents.get('/me/pipeline', async (c) => {
+  const auth = await authorise(c);
+  if (!auth) return c.json({ error: 'Not authorised.' }, 401);
+  return c.json(await pipelineFor(c.env, auth));
+});
 
-  const agentCode = auth.agent?.code ?? auth.targetCode ?? '';
-  const { results } = await c.env.DB.prepare(
-    `SELECT p.paid_at, p.plan, p.amount, p.commission, p.bounty, p.settled_at, f.phone, f.name
-     FROM payments p JOIN farms f ON f.id = p.farm_id
-     WHERE p.agent_code = ? ORDER BY p.created_at DESC LIMIT 100`,
-  )
-    .bind(agentCode)
-    .all();
+agents.get('/me/earnings', async (c) => {
+  const auth = await authorise(c);
+  if (!auth) return c.json({ error: 'Not authorised.' }, 401);
+  return c.json(await earningsFor(c.env, auth));
+});
 
-  return c.json({ currency: PRICE_CURRENCY, earnings: results ?? [] });
+/**
+ * Everything the Agent Portal shows, in one request.
+ *
+ * The portal used to make four, each looking up the agent's key again, which on a slow rural
+ * connection meant four round trips before the screen filled in.
+ */
+agents.get('/me/dashboard', async (c) => {
+  const auth = await authorise(c);
+  if (!auth) return c.json({ error: 'Not authorised.' }, 401);
+  const [summary, farms, earnings, pipeline] = await Promise.all([
+    summaryFor(c.env, auth),
+    farmsFor(c.env, auth),
+    earningsFor(c.env, auth),
+    pipelineFor(c.env, auth),
+  ]);
+  return c.json({ summary, farms: farms.farms, earnings: earnings.earnings, pipeline });
 });
 
 /**

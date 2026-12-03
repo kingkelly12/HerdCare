@@ -31,6 +31,7 @@ function ago(iso: string): string {
 export function CloudBackupSection({ hasRecords }: { hasRecords: boolean }) {
   const colors = useColors();
   const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
+  const [lastError, setLastError] = useState<string | null>(null);
   const [phone, setPhone] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(isSyncing());
   const [outcome, setOutcome] = useState<SyncState | null>(null);
@@ -39,7 +40,10 @@ export function CloudBackupSection({ hasRecords }: { hasRecords: boolean }) {
 
   const reload = useCallback(() => {
     getCloudInstall()
-      .then((row) => setLastSavedAt(row?.lastSyncedAt ?? null))
+      .then((row) => {
+        setLastSavedAt(row?.lastSyncedAt ?? null);
+        setLastError(row?.lastSyncError ?? null);
+      })
       .catch(() => {});
     knownPhone()
       .then(setPhone)
@@ -88,11 +92,15 @@ export function CloudBackupSection({ hasRecords }: { hasRecords: boolean }) {
         ? 'Your records now back up from your other phone.'
         : outcome?.state === 'offline'
           ? 'No internet right now. It will save on its own when there is.'
-          : outcome?.state === 'failed'
-            ? `Could not save: ${outcome.message}`
-            : lastSavedAt
-              ? `Saved online ${ago(lastSavedAt)}. It saves again on its own whenever you change something.`
-              : 'Saves on its own whenever you have internet.';
+          : outcome?.state === 'later'
+            ? outcome.message
+            : outcome?.state === 'failed'
+              ? `Could not save: ${outcome.message}`
+              : lastError
+                ? `Not saving online: ${lastError}${lastSavedAt ? ` The last copy is from ${ago(lastSavedAt)}.` : ''}`
+                : lastSavedAt
+                  ? `Saved online ${ago(lastSavedAt)}. It saves again on its own whenever you change something.`
+                  : 'Saves on its own whenever you have internet.';
 
   return (
     <Surface level="raised" className="gap-3 p-4">

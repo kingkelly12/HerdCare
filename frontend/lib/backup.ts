@@ -41,7 +41,8 @@ import {
   type Supplier,
   type SupplierPayment,
 } from '@/db/schema';
-import { updateSettings } from '@/db/reminders';
+import { getSettings, updateSettings } from '@/db/reminders';
+import { todayYmd } from '@/lib/license/status';
 import { buildBackupReportHtml } from './backupReport';
 
 export const BACKUP_FORMAT = 'herdcare-backup';
@@ -295,12 +296,18 @@ export interface RestoreSummary {
 
 const idSet = (rows: { id: string }[]) => new Set(rows.map((row) => row.id));
 
+type AddedKey = keyof RestoreSummary['added'];
+
 /**
  * Merges a backup into the local database.
  *
  * Merge, never replace: restoring an older backup must not destroy records made since. Animals
  * carry `updatedAt` so the newer copy wins; logged events are immutable in this app, so an id we
- * already hold is simply left alone. This is also the shape the future sync backend will need.
+ * already hold is simply left alone.
+ *
+ * All the records go in inside one transaction. Before, each row was its own awaited write and
+ * its own disk flush, so a large farm took a long time to restore, and a row that failed part way
+ * left the phone holding half a restore. Now it is all or nothing, and one flush.
  */
 export async function restoreBackup(bundle: BackupBundle): Promise<RestoreSummary> {
   const summary: RestoreSummary = {
@@ -328,219 +335,109 @@ export async function restoreBackup(bundle: BackupBundle): Promise<RestoreSummar
     exportedAt: bundle.exportedAt,
   };
 
-  // Animals first: the event tables reference them.
-  const knownAnimals = idSet(await db.select({ id: animals.id }).from(animals));
-  for (const animal of bundle.data.animals) {
-    if (!animal?.id) continue;
-    if (knownAnimals.has(animal.id)) {
-      const [current] = await db.select().from(animals).where(inArray(animals.id, [animal.id]));
-      if (current && animal.updatedAt > current.updatedAt) {
-        await db.update(animals).set(animal).where(inArray(animals.id, [animal.id]));
-        summary.updated++;
-      } else {
-        summary.skipped++;
+  db.transaction((tx) => {
+    /**
+     * Adds the rows whose id is not here yet. `ownerOf` names the record a row belongs to; when
+     * that owner is missing the row is dropped, since foreign keys are not enforced in SQLite and
+     * an orphan would be stored but never reachable. `adjust` rewrites a row before it goes in.
+     */
+    function merge<T extends { id: string }>(
+      table: any,
+      rows: T[] | undefined,
+      key: AddedKey,
+      options: { ownerOf?: (row: T) => string | null | undefined; owners?: Set<string>; adjust?: (row: T) => T } = {},
+    ): Set<string> {
+      const known = idSet(tx.select({ id: table.id }).from(table).all() as { id: string }[]);
+      for (const row of rows ?? []) {
+        if (!row?.id || known.has(row.id)) {
+          summary.skipped++;
+          continue;
+        }
+        if (options.ownerOf && options.owners) {
+          const owner = options.ownerOf(row);
+          if (!owner || !options.owners.has(owner)) {
+            summary.skipped++;
+            continue;
+          }
+        }
+        tx.insert(table).values(options.adjust ? options.adjust(row) : row).run();
+        known.add(row.id);
+        summary.added[key]++;
       }
-      continue;
+      return known;
     }
-    await db.insert(animals).values(animal);
-    knownAnimals.add(animal.id);
-    summary.added.animals++;
-  }
 
-  /**
-   * Shared guard for the event tables. Foreign keys are not enforced at the SQLite level, so an
-   * event whose animal is missing would become an invisible orphan — drop it rather than store
-   * something unreachable.
-   */
-  function acceptable(id: string | undefined, ownerId: string | null | undefined, known: Set<string>): boolean {
-    if (!id || known.has(id) || !ownerId || !knownAnimals.has(ownerId)) {
-      summary.skipped++;
-      return false;
+    // Animals first: the event tables reference them. Read once into a map, rather than one query
+    // per animal, to decide whether the incoming copy is newer.
+    const localAnimals = new Map(
+      tx.select({ id: animals.id, updatedAt: animals.updatedAt }).from(animals).all().map((row) => [row.id, row.updatedAt]),
+    );
+    for (const animal of bundle.data.animals) {
+      if (!animal?.id) continue;
+      const current = localAnimals.get(animal.id);
+      if (current !== undefined) {
+        if (animal.updatedAt > current) {
+          tx.update(animals).set(animal).where(inArray(animals.id, [animal.id])).run();
+          summary.updated++;
+        } else {
+          summary.skipped++;
+        }
+        continue;
+      }
+      tx.insert(animals).values(animal).run();
+      localAnimals.set(animal.id, animal.updatedAt);
+      summary.added.animals++;
     }
-    return true;
-  }
+    const knownAnimals = new Set(localAnimals.keys());
 
-  const knownBreeding = idSet(await db.select({ id: breedingEvents.id }).from(breedingEvents));
-  for (const row of bundle.data.breedingEvents ?? []) {
-    if (!acceptable(row?.id, row?.animalId, knownBreeding)) continue;
-    await db.insert(breedingEvents).values(row);
-    knownBreeding.add(row.id);
-    summary.added.breedingEvents++;
-  }
+    merge(breedingEvents, bundle.data.breedingEvents, 'breedingEvents', { ownerOf: (r) => r.animalId, owners: knownAnimals });
+    merge(birthRecords, bundle.data.birthRecords, 'birthRecords', { ownerOf: (r) => r.motherId, owners: knownAnimals });
+    merge(healthLogs, bundle.data.healthLogs, 'healthLogs', { ownerOf: (r) => r.animalId, owners: knownAnimals });
+    merge(milkRecords, bundle.data.milkRecords, 'milkRecords', { ownerOf: (r) => r.animalId, owners: knownAnimals });
 
-  const knownBirths = idSet(await db.select({ id: birthRecords.id }).from(birthRecords));
-  for (const row of bundle.data.birthRecords ?? []) {
-    if (!acceptable(row?.id, row?.motherId, knownBirths)) continue;
-    await db.insert(birthRecords).values(row);
-    knownBirths.add(row.id);
-    summary.added.birthRecords++;
-  }
-
-  const knownHealth = idSet(await db.select({ id: healthLogs.id }).from(healthLogs));
-  for (const row of bundle.data.healthLogs ?? []) {
-    if (!acceptable(row?.id, row?.animalId, knownHealth)) continue;
-    await db.insert(healthLogs).values(row);
-    knownHealth.add(row.id);
-    summary.added.healthLogs++;
-  }
-
-  const knownMilk = idSet(await db.select({ id: milkRecords.id }).from(milkRecords));
-  for (const row of bundle.data.milkRecords ?? []) {
-    if (!acceptable(row?.id, row?.animalId, knownMilk)) continue;
-    await db.insert(milkRecords).values(row);
-    knownMilk.add(row.id);
-    summary.added.milkRecords = (summary.added.milkRecords ?? 0) + 1;
-  }
-
-  // Money is restored even when the animal it referenced is gone — the transaction still happened,
-  // so the link is dropped rather than the record. Losing it would understate the farmer's books.
-  const knownSuppliers = idSet(await db.select({ id: suppliers.id }).from(suppliers));
-  for (const row of bundle.data.suppliers ?? []) {
-    if (!row?.id || knownSuppliers.has(row.id)) {
-      summary.skipped++;
-      continue;
-    }
-    await db.insert(suppliers).values(row);
-    knownSuppliers.add(row.id);
-    summary.added.suppliers = (summary.added.suppliers ?? 0) + 1;
-  }
-
-  const knownSupplierPayments = idSet(await db.select({ id: supplierPayments.id }).from(supplierPayments));
-  for (const row of bundle.data.supplierPayments ?? []) {
-    if (!row?.id || knownSupplierPayments.has(row.id) || !row.supplierId || !knownSuppliers.has(row.supplierId)) {
-      summary.skipped++;
-      continue;
-    }
-    await db.insert(supplierPayments).values(row);
-    knownSupplierPayments.add(row.id);
-    summary.added.supplierPayments = (summary.added.supplierPayments ?? 0) + 1;
-  }
-
-  const knownExpenses = idSet(await db.select({ id: expenses.id }).from(expenses));
-  for (const row of bundle.data.expenses ?? []) {
-    if (!row?.id || knownExpenses.has(row.id)) {
-      summary.skipped++;
-      continue;
-    }
-    await db.insert(expenses).values({
-      ...row,
-      animalId: row.animalId && knownAnimals.has(row.animalId) ? row.animalId : null,
-      supplierId: row.supplierId && knownSuppliers.has(row.supplierId) ? row.supplierId : null,
+    // Money is restored even when the animal it referenced is gone: the transaction still happened,
+    // so the link is dropped rather than the record. Losing it would understate the farmer's books.
+    const knownSuppliers = merge(suppliers, bundle.data.suppliers, 'suppliers');
+    merge(supplierPayments, bundle.data.supplierPayments, 'supplierPayments', {
+      ownerOf: (r) => r.supplierId,
+      owners: knownSuppliers,
     });
-    knownExpenses.add(row.id);
-    summary.added.expenses = (summary.added.expenses ?? 0) + 1;
-  }
+    merge(expenses, bundle.data.expenses, 'expenses', {
+      adjust: (r) => ({
+        ...r,
+        animalId: r.animalId && knownAnimals.has(r.animalId) ? r.animalId : null,
+        supplierId: r.supplierId && knownSuppliers.has(r.supplierId) ? r.supplierId : null,
+      }),
+    });
+    merge(incomeEntries, bundle.data.incomeEntries, 'incomeEntries', {
+      adjust: (r) => ({ ...r, animalId: r.animalId && knownAnimals.has(r.animalId) ? r.animalId : null }),
+    });
 
-  const knownIncome = idSet(await db.select({ id: incomeEntries.id }).from(incomeEntries));
-  for (const row of bundle.data.incomeEntries ?? []) {
-    if (!row?.id || knownIncome.has(row.id)) {
-      summary.skipped++;
-      continue;
-    }
-    await db
-      .insert(incomeEntries)
-      .values({ ...row, animalId: row.animalId && knownAnimals.has(row.animalId) ? row.animalId : null });
-    knownIncome.add(row.id);
-    summary.added.incomeEntries = (summary.added.incomeEntries ?? 0) + 1;
-  }
-
-  // Flocks stand alone — they reference no animal, so they restore before their own events.
-  const knownFlocks = idSet(await db.select({ id: flocks.id }).from(flocks));
-  for (const row of bundle.data.flocks ?? []) {
-    if (!row?.id || knownFlocks.has(row.id)) {
-      summary.skipped++;
-      continue;
-    }
-    await db.insert(flocks).values(row);
-    knownFlocks.add(row.id);
-    summary.added.flocks = (summary.added.flocks ?? 0) + 1;
-  }
-
-  const knownFlockEvents = idSet(await db.select({ id: flockEvents.id }).from(flockEvents));
-  for (const row of bundle.data.flockEvents ?? []) {
-    // An event whose flock is missing would silently distort that flock's bird count, so it is
-    // dropped for the same reason an orphaned animal event is.
-    if (!row?.id || knownFlockEvents.has(row.id) || !row.flockId || !knownFlocks.has(row.flockId)) {
-      summary.skipped++;
-      continue;
-    }
-    await db.insert(flockEvents).values(row);
-    knownFlockEvents.add(row.id);
-    summary.added.flockEvents = (summary.added.flockEvents ?? 0) + 1;
-  }
-
-  const knownEggs = idSet(await db.select({ id: eggRecords.id }).from(eggRecords));
-  for (const row of bundle.data.eggRecords ?? []) {
-    // Same orphan rule as flock events: a collection with no flock would count toward nothing.
-    if (!row?.id || knownEggs.has(row.id) || !row.flockId || !knownFlocks.has(row.flockId)) {
-      summary.skipped++;
-      continue;
-    }
-    await db.insert(eggRecords).values(row);
-    knownEggs.add(row.id);
-    summary.added.eggRecords = (summary.added.eggRecords ?? 0) + 1;
-  }
-
-  const knownHatches = idSet(await db.select({ id: hatchBatches.id }).from(hatchBatches));
-  for (const row of bundle.data.hatchBatches ?? []) {
-    if (!row?.id || knownHatches.has(row.id)) {
-      summary.skipped++;
-      continue;
-    }
+    // Flocks stand alone, so they go in before their own events. An event or egg collection with no
+    // flock would silently distort a bird count or count toward nothing, so it is dropped.
+    const knownFlocks = merge(flocks, bundle.data.flocks, 'flocks');
+    merge(flockEvents, bundle.data.flockEvents, 'flockEvents', { ownerOf: (r) => r.flockId, owners: knownFlocks });
+    merge(eggRecords, bundle.data.eggRecords, 'eggRecords', { ownerOf: (r) => r.flockId, owners: knownFlocks });
     // Both flock links are optional, so a batch outlives a flock that did not come back.
-    await db.insert(hatchBatches).values({
-      ...row,
-      sourceFlockId: row.sourceFlockId && knownFlocks.has(row.sourceFlockId) ? row.sourceFlockId : null,
-      resultingFlockId: row.resultingFlockId && knownFlocks.has(row.resultingFlockId) ? row.resultingFlockId : null,
+    merge(hatchBatches, bundle.data.hatchBatches, 'hatchBatches', {
+      adjust: (r) => ({
+        ...r,
+        sourceFlockId: r.sourceFlockId && knownFlocks.has(r.sourceFlockId) ? r.sourceFlockId : null,
+        resultingFlockId: r.resultingFlockId && knownFlocks.has(r.resultingFlockId) ? r.resultingFlockId : null,
+      }),
     });
-    knownHatches.add(row.id);
-    summary.added.hatchBatches = (summary.added.hatchBatches ?? 0) + 1;
-  }
 
-  const knownCustomers = idSet(await db.select({ id: customers.id }).from(customers));
-  for (const row of bundle.data.customers ?? []) {
-    if (!row?.id || knownCustomers.has(row.id)) {
-      summary.skipped++;
-      continue;
-    }
-    await db.insert(customers).values(row);
-    knownCustomers.add(row.id);
-    summary.added.customers = (summary.added.customers ?? 0) + 1;
-  }
+    // A delivery or payment with no customer would leave money floating against nobody, which is
+    // worse than losing the row: the balance it belongs to could never be reached again.
+    const knownCustomers = merge(customers, bundle.data.customers, 'customers');
+    merge(deliveries, bundle.data.deliveries, 'deliveries', { ownerOf: (r) => r.customerId, owners: knownCustomers });
+    merge(customerPayments, bundle.data.customerPayments, 'customerPayments', {
+      ownerOf: (r) => r.customerId,
+      owners: knownCustomers,
+    });
 
-  // A delivery or payment with no customer would leave money floating against nobody, which is
-  // worse than losing the row — the balance it belongs to could never be reached again.
-  const knownDeliveries = idSet(await db.select({ id: deliveries.id }).from(deliveries));
-  for (const row of bundle.data.deliveries ?? []) {
-    if (!row?.id || knownDeliveries.has(row.id) || !row.customerId || !knownCustomers.has(row.customerId)) {
-      summary.skipped++;
-      continue;
-    }
-    await db.insert(deliveries).values(row);
-    knownDeliveries.add(row.id);
-    summary.added.deliveries = (summary.added.deliveries ?? 0) + 1;
-  }
-
-  const knownPayments = idSet(await db.select({ id: customerPayments.id }).from(customerPayments));
-  for (const row of bundle.data.customerPayments ?? []) {
-    if (!row?.id || knownPayments.has(row.id) || !row.customerId || !knownCustomers.has(row.customerId)) {
-      summary.skipped++;
-      continue;
-    }
-    await db.insert(customerPayments).values(row);
-    knownPayments.add(row.id);
-    summary.added.customerPayments = (summary.added.customerPayments ?? 0) + 1;
-  }
-
-  const knownSchedules = idSet(await db.select({ id: reminderSchedules.id }).from(reminderSchedules));
-  for (const schedule of bundle.data.reminderSchedules ?? []) {
-    if (!schedule?.id || knownSchedules.has(schedule.id)) {
-      summary.skipped++;
-      continue;
-    }
-    await db.insert(reminderSchedules).values(schedule);
-    summary.added.reminderSchedules++;
-  }
+    merge(reminderSchedules, bundle.data.reminderSchedules, 'reminderSchedules');
+  });
 
   // Preferences travel with the backup so a farmer setting up a replacement phone does not have
   // to rebuild them from memory. `lastBackupAt` is deliberately excluded: it describes this
@@ -553,10 +450,30 @@ export async function restoreBackup(bundle: BackupBundle): Promise<RestoreSummar
   // The `licenses` table is deliberately absent from this whole file. A backup is a file a farmer
   // can hand to anyone, and an activation travelling inside one would unlock every phone it
   // reached. Renewal is a code from an agent, not something restored.
+  //
+  // The trial start is the one preference that unlocks something, and a backup is a JSON file anyone
+  // can edit. So it can only ever move the trial *earlier* (continuing an older trial on a new
+  // phone, which is the point of carrying it), never later. The clock mark stays this phone's own.
   const [incomingSettings] = bundle.data.settings ?? [];
   if (incomingSettings) {
-    const { id: _id, lastBackupAt: _lastBackupAt, createdAt: _createdAt, updatedAt: _updatedAt, ...preferences } =
-      incomingSettings as Record<string, unknown>;
+    const {
+      id: _id,
+      lastBackupAt: _lastBackupAt,
+      createdAt: _createdAt,
+      updatedAt: _updatedAt,
+      clockHighWater: _clockHighWater,
+      trialStartedAt: incomingTrialStart,
+      ...preferences
+    } = incomingSettings as Record<string, unknown>;
+    const local = await getSettings();
+    if (
+      typeof incomingTrialStart === 'string' &&
+      /^\d{4}-\d{2}-\d{2}$/.test(incomingTrialStart) &&
+      incomingTrialStart <= todayYmd() &&
+      (!local.trialStartedAt || incomingTrialStart < local.trialStartedAt)
+    ) {
+      preferences.trialStartedAt = incomingTrialStart;
+    }
     if (Object.keys(preferences).length > 0) {
       await updateSettings(preferences as Parameters<typeof updateSettings>[0]);
     }

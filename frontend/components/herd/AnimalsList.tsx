@@ -16,6 +16,7 @@ import { db } from '@/db/client';
 import { ANIMAL_STATUSES, animals, type AnimalStatus, type Species } from '@/db/schema';
 import { useColors } from '@/theme/colors';
 import { SPECIES_LIST } from '@/utils/livestockRules';
+import { useWriteGate } from '@/components/license/useWriteGate';
 
 const SPECIES_FILTER_OPTIONS = [{ value: 'all' as const, label: 'All species' }, ...SPECIES_LIST];
 const STATUS_FILTER_OPTIONS = [
@@ -25,6 +26,7 @@ const STATUS_FILTER_OPTIONS = [
 
 export function AnimalsList({ header }: { header: React.ReactNode }) {
   const colors = useColors();
+  const mayWrite = useWriteGate();
   const [search, setSearch] = useState('');
   const [speciesFilter, setSpeciesFilter] = useState<Species | 'all'>('all');
   const [statusFilter, setStatusFilter] = useState<AnimalStatus | 'all'>('all');
@@ -63,6 +65,7 @@ export function AnimalsList({ header }: { header: React.ReactNode }) {
 
   async function applyBulkStatus(status: AnimalStatus) {
     if (selectedIds.size === 0) return;
+    if (!mayWrite()) return;
     const ids = [...selectedIds];
     const count = ids.length;
 

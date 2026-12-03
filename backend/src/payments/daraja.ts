@@ -59,17 +59,44 @@ export function stkPassword(shortCode: string, passKey: string, timestamp: strin
   return btoa(`${shortCode}${passKey}${timestamp}`);
 }
 
+/**
+ * The last access token, kept for as long as the Worker instance lives.
+ *
+ * A Daraja token lasts an hour, and asking for a fresh one on every payment added a round trip to
+ * Safaricom before every PIN prompt, and counted against Daraja's rate limit. Keyed on the
+ * credentials and environment, so switching sandbox to production never reuses the wrong token.
+ */
+let cachedToken: { key: string; token: string; expiresAt: number } | null = null;
+
+/** Refreshed this long before Safaricom says it expires, so a token never dies mid-request. */
+const TOKEN_EXPIRY_MARGIN_MS = 60_000;
+
 async function accessToken(config: DarajaConfig): Promise<string> {
   const credentials = btoa(`${config.consumerKey}:${config.consumerSecret}`);
+  const cacheKey = `${baseUrl(config)}|${credentials}`;
+  if (cachedToken && cachedToken.key === cacheKey && Date.now() < cachedToken.expiresAt) return cachedToken.token;
+
   const response = await fetch(`${baseUrl(config)}/oauth/v1/generate?grant_type=client_credentials`, {
     headers: { Authorization: `Basic ${credentials}` },
   });
 
   if (!response.ok) throw new Error(`Daraja rejected our credentials (${response.status}).`);
 
-  const data = (await response.json()) as { access_token?: string };
+  const data = (await response.json()) as { access_token?: string; expires_in?: string | number };
   if (!data.access_token) throw new Error('Daraja returned no access token.');
+
+  const lifetimeSeconds = Number(data.expires_in) > 0 ? Number(data.expires_in) : 3599;
+  cachedToken = {
+    key: cacheKey,
+    token: data.access_token,
+    expiresAt: Date.now() + lifetimeSeconds * 1000 - TOKEN_EXPIRY_MARGIN_MS,
+  };
   return data.access_token;
+}
+
+/** Forgets the cached token, so a token Safaricom has revoked early is not reused. */
+function dropCachedToken(): void {
+  cachedToken = null;
 }
 
 export function createDaraja(config: DarajaConfig): PaymentProvider {
@@ -105,7 +132,8 @@ export function createDaraja(config: DarajaConfig): PaymentProvider {
         }),
       });
 
-      const data = (await response.json()) as Record<string, unknown>;
+      if (response.status === 401) dropCachedToken();
+      const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
 
       if (!response.ok || data.ResponseCode !== '0') {
         const message =

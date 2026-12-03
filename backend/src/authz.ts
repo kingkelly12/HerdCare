@@ -8,19 +8,21 @@
 /**
  * Whether a caller may issue a recovery code for a phone number.
  *
- * Covers farmers who have not paid yet, who have a backup but no row in `farms`. For those, the
- * agent has to be the one the farmer's own phone names in its backups (`installs.agent_code`). A
- * referral is not enough: anybody can file one for any number, and a recovery code opens that
- * farmer's records.
+ * An agent may recover only a farm whose `agent_code` names them. That column is written only when
+ * money has actually arrived from the farmer's own number (see the payment callback), so it is the
+ * one agent link nobody can forge.
+ *
+ * Nothing the server is merely *told* counts: not a referral, and not the agent code an install
+ * reports in its backups. Both arrive on open endpoints that accept any phone number, so trusting
+ * them let anybody register as an agent, name a stranger's number, and pull that farmer's records.
+ * A farmer who has not paid yet is therefore recovered by SMS, or by the admin.
  */
 export function mayRecoverPhone(args: {
   isAdmin: boolean;
   callerAgentCode: string | null;
   farmAgentCode: string | null;
-  installAgentCodes: (string | null)[];
 }): boolean {
   if (args.isAdmin) return true;
-  if (!args.callerAgentCode) return false;
-  if (args.farmAgentCode) return args.farmAgentCode === args.callerAgentCode;
-  return args.installAgentCodes.some((code) => code === args.callerAgentCode);
+  if (!args.callerAgentCode || !args.farmAgentCode) return false;
+  return args.farmAgentCode === args.callerAgentCode;
 }

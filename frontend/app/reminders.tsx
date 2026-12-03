@@ -17,9 +17,11 @@ import { daysFromToday } from '@/utils/livestockRules';
 import { isReminderTypeEnabled } from '@/utils/reminderRules';
 import { SPECIES_RULES } from '@/utils/livestockRules';
 import { useColors } from '@/theme/colors';
+import { useWriteGate } from '@/components/license/useWriteGate';
 
 export default function RemindersScreen() {
   const colors = useColors();
+  const mayWrite = useWriteGate();
   // Recomputing what's due is a full rebuild of the reminder projection (see
   // rebuildDerivedReminders), not a single read — it touches the reminders table many times in a
   // row, and each of those writes pokes the live query below. Without tracking it here, that
@@ -78,6 +80,7 @@ export default function RemindersScreen() {
   // log/breeding.tsx. It can block on an OS permission dialog, and swiping through several
   // reminders in a row would otherwise queue up that wait behind each card.
   async function handleDone(id: string) {
+    if (!mayWrite()) return;
     await completeReminder(id);
     refreshRemindersAndNotifications().catch(() => {});
   }

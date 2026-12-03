@@ -53,16 +53,22 @@ export async function loadLicenseStatus(): Promise<LicenseStatus> {
  * calving without being shown a price, asked for a code, or introduced to an agent. The bill comes
  * up six months later, once the app has earned the conversation.
  */
-async function startOrReadTrial(today: string): Promise<LicenseStatus> {
+async function startOrReadTrial(deviceToday: string): Promise<LicenseStatus> {
   const prefs = await getSettings();
   const hasReferral = Boolean(prefs?.agentCode && prefs.agentCode.trim().length > 0);
+  // Same defence as a paid licence: a clock wound backwards is overruled by the latest date seen,
+  // or setting the phone back a few months would keep the free trial going for ever.
+  const today = effectiveToday(deviceToday, prefs?.clockHighWater);
 
-  if (!prefs?.trialStartedAt) {
-    await updateSettings({ trialStartedAt: today });
-    return readTrialStatus(today, today, hasReferral);
+  // A start date in the future can only come from a clock that was wound forward and back, or an
+  // edited backup file. Counting from it would lengthen the trial, so it is pulled back to today.
+  const startedAt = !prefs?.trialStartedAt || prefs.trialStartedAt > today ? today : prefs.trialStartedAt;
+
+  if (startedAt !== prefs?.trialStartedAt || today !== prefs?.clockHighWater) {
+    await updateSettings({ trialStartedAt: startedAt, clockHighWater: today });
   }
 
-  return readTrialStatus(prefs.trialStartedAt, today, hasReferral);
+  return readTrialStatus(startedAt, today, hasReferral);
 }
 
 export type ActivationResult = { ok: true; status: LicenseStatus } | { ok: false; reason: string };
